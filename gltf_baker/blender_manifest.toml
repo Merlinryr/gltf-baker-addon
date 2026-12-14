@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+
+id = "gltf_baker"
+version = "0.1.0"
+name = "glTF Baker"
+tagline = "glTF export with Y-up, Draco, KTX2 textures and naming rules"
+maintainer = "merlino"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Write glTF exports and run the bundled KTX encoder"
