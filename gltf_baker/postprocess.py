@@ -158,11 +158,13 @@ def apply_ktx2(gltf, bin_, base_dir, o, warn):
             usage[src] = (s or srgb, n or normal)
 
     replaced, converted = {}, set()
-    for i, img in enumerate(gltf.get('images', [])):
+    images = gltf.get('images', [])
+    for i, img in enumerate(images):
         srgb, normal = usage.get(i, (True, False))
         uastc = o['codec'] == 'UASTC' or (o['codec'] == 'AUTO' and normal)
         args = ktx_args(srgb, uastc, o)
         label = img.get('name', f'image {i}')
+        yield f'Encoding {label} to KTX2 ({i + 1}/{len(images)})', i / len(images)
         if 'bufferView' in img:
             view = gltf['bufferViews'][img['bufferView']]
             start = view.get('byteOffset', 0)
@@ -201,10 +203,31 @@ def apply_ktx2(gltf, bin_, base_dir, o, warn):
     return repack_bin(gltf, bin_, replaced) if replaced else bin_
 
 
+def scaled(steps, start, span):
+    """Re-yield (label, fraction) steps remapped into [start, start + span]; returns the steps' result."""
+    while True:
+        try:
+            label, f = next(steps)
+        except StopIteration as done:
+            return done.value
+        yield label, start + span * f
+
+
+def drain(steps):
+    """Run (label, fraction) steps to the end and return their result."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
 def process(path, naming=None, ktx=None):
-    """Post-process an exported .glb/.gltf in place. Returns {'warnings', 'geometry', 'images'}."""
+    """Post-process an exported .glb/.gltf in place, yielding (label, fraction) progress steps.
+    Returns {'warnings', 'geometry', 'images'}."""
     warnings = []
     base_dir = os.path.dirname(path)
+    yield 'Reading glTF', 0
     is_glb = path.lower().endswith('.glb')
     if is_glb:
         gltf, bin_ = read_glb(path)
@@ -212,11 +235,13 @@ def process(path, naming=None, ktx=None):
         with open(path, encoding='utf-8') as f:
             gltf, bin_ = json.load(f), b''
     if naming:
+        yield 'Applying naming rules', 0.05
         rename_gltf(gltf, **naming)
         if 'images' in naming['categories']:
             rename_image_files(gltf, base_dir)
     if ktx:
-        bin_ = apply_ktx2(gltf, bin_, base_dir, ktx, warnings.append)
+        bin_ = yield from scaled(apply_ktx2(gltf, bin_, base_dir, ktx, warnings.append), 0.1, 0.85)
+    yield 'Writing file', 0.95
     if is_glb:
         write_glb(path, gltf, bin_)
     else:

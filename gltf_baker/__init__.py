@@ -4,7 +4,7 @@ import sys
 import tempfile
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
 from . import postprocess
@@ -134,7 +134,9 @@ def ktx_exe(context):
 
 
 def export(context, path):
+    """Yields (label, fraction) progress steps; returns (written path, post-process result)."""
     s = context.scene.gltf_baker
+    yield 'Preparing export', 0
     base = path = bpy.path.ensure_ext(os.path.splitext(path)[0], '.glb' if s.format == 'GLB' else '.gltf')
     if s.versioning:
         path = versioned_path(path, (s.naming and s.naming_sep) or '_')
@@ -148,10 +150,11 @@ def export(context, path):
                          uastc_quality=s.ktx_uastc_quality, zstd=s.ktx_zstd, mipmaps=s.ktx_mipmaps,
                          max_size=s.ktx_max_size)
     out_dir = os.path.dirname(path)
-    os.makedirs(out_dir, exist_ok=True)
-    # Export into a temp dir so a failed post-process never leaves a half-baked file at the target.
-    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+    # Export into a temp dir beside the chosen file so a failed or cancelled export writes nothing;
+    # the version folder is only created once the files are ready to move.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(base)) as tmp:
         tmp_path = os.path.join(tmp, os.path.basename(path))
+        yield 'Exporting glTF' + (' with Draco' if s.draco else ''), 0.02
         bpy.ops.export_scene.gltf(
             filepath=tmp_path, export_format=s.format, export_yup=True,
             use_selection=s.use_selection, use_visible=s.use_visible,
@@ -162,7 +165,9 @@ def export(context, path):
             export_draco_position_quantization=s.draco_position,
             export_draco_normal_quantization=s.draco_normal,
             export_draco_texcoord_quantization=s.draco_texcoord)
-        result = postprocess.process(tmp_path, naming, ktx)
+        result = yield from postprocess.scaled(postprocess.process(tmp_path, naming, ktx), 0.3, 0.68)
+        yield 'Saving files', 0.98
+        os.makedirs(out_dir, exist_ok=True)
         for name in os.listdir(tmp):
             os.replace(os.path.join(tmp, name), os.path.join(out_dir, name))
     s.last_path = base
@@ -178,20 +183,84 @@ def report_issues(op, issues):
         op.report({'WARNING'}, issue)
 
 
-def run(op, context, path):
-    report_issues(op, scene_checks(context, context.scene.gltf_baker))
-    try:
-        path, r = export(context, path)
-    except Exception as e:
-        op.report({'ERROR'}, str(e))
-        return {'CANCELLED'}
+def report_result(op, path, r):
     report_issues(op, r['warnings'])
     textures = sum(size for _, size in r['images'])
     total = os.path.getsize(path) + (0 if path.endswith('.glb') else r['geometry'] + textures)
     top = ', '.join(f'{name} {kb(size)}' for name, size in r['images'][:3])
     op.report({'INFO'}, f'Exported {os.path.basename(path)} ({kb(total)}) · '
                         f'geometry {kb(r["geometry"])} · textures {kb(textures)}' + (f' · largest: {top}' if top else ''))
-    return {'FINISHED'}
+
+
+def draw_progress(layout, wm):
+    layout.progress(factor=wm.gltf_baker_progress, type='BAR', text=wm.gltf_baker_status)
+
+
+def draw_status_bar(self, context):
+    row = self.layout.row()
+    row.ui_units_x = 22
+    draw_progress(row, context.window_manager)
+    self.layout.label(text='Cancel', icon='EVENT_ESC')
+
+
+def set_progress(context, label='', factor=0.0):
+    """Single progress state: an empty label means no export is running."""
+    wm = context.window_manager
+    wm.gltf_baker_status, wm.gltf_baker_progress = label, factor
+    if context.workspace:
+        context.workspace.status_text_set(draw_status_bar if label else None)
+    for window in wm.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
+class ExportRunner:
+    """Shared by the export operators: runs export() one step per timer tick so the progress bar redraws."""
+
+    @classmethod
+    def poll(cls, context):
+        return not context.window_manager.gltf_baker_status
+
+    def start(self, context, path):
+        report_issues(self, scene_checks(context, context.scene.gltf_baker))
+        self.steps, self.timer = export(context, path), None
+        if bpy.app.background:  # no event loop: run straight through
+            while not (done := self.step(context)):
+                pass
+            return done
+        self.timer = context.window_manager.event_timer_add(0.01, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        set_progress(context, 'Starting export')
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            self.steps.close()  # unwinds export(): the temp dir is removed, nothing is written
+            return self.finish(context, 'Export cancelled')
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+        return self.step(context) or {'RUNNING_MODAL'}
+
+    def step(self, context):
+        """Advance one step; returns the operator result once finished, else None."""
+        try:
+            label, factor = next(self.steps)
+        except StopIteration as done:
+            path, r = done.value
+            report_result(self, path, r)
+            return self.finish(context)
+        except Exception as e:
+            return self.finish(context, str(e))
+        set_progress(context, label, factor)
+
+    def finish(self, context, error=None):
+        if self.timer:
+            context.window_manager.event_timer_remove(self.timer)
+        set_progress(context)
+        if error:
+            self.report({'ERROR'}, error)
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
 
 class GLTF_BAKER_OT_check(bpy.types.Operator):
@@ -207,7 +276,7 @@ class GLTF_BAKER_OT_check(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class EXPORT_SCENE_OT_gltf_baker(bpy.types.Operator, ExportHelper):
+class EXPORT_SCENE_OT_gltf_baker(ExportRunner, bpy.types.Operator, ExportHelper):
     """Export glTF with Y-up, Draco, KTX2 and naming rules"""
     bl_idname = 'export_scene.gltf_baker'
     bl_label = 'Export glTF (Baker)'
@@ -225,20 +294,20 @@ class EXPORT_SCENE_OT_gltf_baker(bpy.types.Operator, ExportHelper):
         draw_settings(self.layout, context.scene.gltf_baker)
 
     def execute(self, context):
-        return run(self, context, self.filepath)
+        return self.start(context, self.filepath)
 
 
-class GLTF_BAKER_OT_reexport(bpy.types.Operator):
+class GLTF_BAKER_OT_reexport(ExportRunner, bpy.types.Operator):
     """Re-export to the last path with the current settings"""
     bl_idname = 'gltf_baker.reexport'
     bl_label = 'Re-export'
 
     @classmethod
     def poll(cls, context):
-        return bool(context.scene.gltf_baker.last_path)
+        return super().poll(context) and bool(context.scene.gltf_baker.last_path)
 
     def execute(self, context):
-        return run(self, context, context.scene.gltf_baker.last_path)
+        return self.start(context, context.scene.gltf_baker.last_path)
 
 
 class VIEW3D_PT_gltf_baker(bpy.types.Panel):
@@ -249,6 +318,8 @@ class VIEW3D_PT_gltf_baker(bpy.types.Panel):
 
     def draw(self, context):
         s = context.scene.gltf_baker
+        if context.window_manager.gltf_baker_status:
+            draw_progress(self.layout, context.window_manager)
         row = self.layout.row(align=True)
         row.operator(EXPORT_SCENE_OT_gltf_baker.bl_idname, text='Export…', icon='EXPORT')
         row.operator(GLTF_BAKER_OT_reexport.bl_idname, icon='FILE_REFRESH')
@@ -270,11 +341,15 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.gltf_baker = PointerProperty(type=GltfBakerSettings)
+    bpy.types.WindowManager.gltf_baker_status = StringProperty()
+    bpy.types.WindowManager.gltf_baker_progress = FloatProperty(subtype='FACTOR', min=0, max=1)
     bpy.types.TOPBAR_MT_file_export.append(menu_export)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     del bpy.types.Scene.gltf_baker
+    del bpy.types.WindowManager.gltf_baker_status
+    del bpy.types.WindowManager.gltf_baker_progress
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

@@ -99,3 +99,12 @@ assert bpy.ops.export_scene.gltf_baker(filepath=os.path.join(out, 'crate.gltf'))
 assert 'crate_color.png' in os.listdir(os.path.join(out, 'crate_v04'))
 assert not any(f.startswith('tmp') for f in os.listdir(out)), os.listdir(out)
 print('E2E OK')
+
+# Cancel mid-export (what Esc does): nothing is written, temp dir removed
+cancel_dir = tempfile.mkdtemp()
+steps = gltf_baker.export(bpy.context, os.path.join(cancel_dir, 'cancel.glb'))
+labels = [next(steps)[0] for _ in range(3)]
+steps.close()
+assert os.listdir(cancel_dir) == [], os.listdir(cancel_dir)
+print('cancelled after', labels)
+print('CANCEL OK')
